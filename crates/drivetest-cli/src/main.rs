@@ -24,6 +24,7 @@ use drivetest_core::runner::{JobEvent, JobKind, JobRequest, start_job};
 use drivetest_core::scan::{BlockStatus, ScanConfig, ScanMode};
 use drivetest_core::speedclass::SpeedClassConfig;
 use drivetest_core::stale::StaleConfig;
+use drivetest_core::support::SystemCheck;
 use drivetest_core::writetest::{WriteTestConfig, WriteTestKind};
 
 const EXIT_OK: u8 = 0;
@@ -48,6 +49,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check system, GUI graphics and per-drive health-score compatibility.
+    Check {
+        /// Print JSON instead of plain text.
+        #[arg(long)]
+        json: bool,
+    },
     /// List drives with their role, health interface and volumes.
     List {
         /// Print JSON instead of a table.
@@ -312,6 +319,7 @@ fn main() -> ExitCode {
         }
     };
     let result = match cli.command {
+        Command::Check { json } => check(&*platform, json),
         Command::List { json } => list(&*platform, json),
         Command::Health { disk, json } => health(&*platform, disk, json),
         Command::SelfTest { disk, extended, report } => {
@@ -528,7 +536,11 @@ fn health(p: &dyn Platform, disk: u32, json: bool) -> Result<u8, String> {
     };
     if json {
         let mut value = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
-        value["health_score"] = serde_json::to_value(snap.health_score(d.media)).map_err(|e| e.to_string())?;
+        let score_result = snap.health_score_result(d.media);
+        value["health_score"] = serde_json::to_value(score_result.as_ref().ok()).map_err(|e| e.to_string())?;
+        if let Err(reason) = &score_result {
+            value["health_score_unavailable_reason"] = serde_json::Value::String(reason.clone());
+        }
         println!("{}", serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?);
         return Ok(exit);
     }
@@ -537,15 +549,97 @@ fn health(p: &dyn Platform, disk: u32, json: bool) -> Result<u8, String> {
     Ok(exit)
 }
 
-fn print_health(d: &DriveInfo, snap: &HealthSnapshot) {
-    if let Some(score) = snap.health_score(d.media) {
-        println!("Custom health score: {}% ({})", score.percent, score.status.label());
-        println!("  Base {}% ({})", score.base_percent, score.base_source);
-        for reason in score.adjustments {
-            println!("  {reason}");
+fn system_check() -> SystemCheck {
+    #[cfg(windows)]
+    {
+        drivetest_win::check_system()
+    }
+    #[cfg(not(windows))]
+    {
+        SystemCheck::non_windows()
+    }
+}
+
+fn check(p: &dyn Platform, json: bool) -> Result<u8, String> {
+    let sys = system_check();
+    let (drives, enum_error) = match p.enumerate() {
+        Ok(drives) => (drives, None),
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    };
+    let drive_reports: Vec<_> = drives
+        .iter()
+        .map(|d| {
+            let snap = p.read_health(d.number).unwrap_or_else(|e| HealthSnapshot::unavailable(e.to_string()));
+            let score = snap.health_score_result(d.media);
+            (d, snap, score)
+        })
+        .collect();
+
+    if json {
+        let drive_json: Vec<serde_json::Value> = drive_reports
+            .iter()
+            .map(|(d, snap, score)| {
+                serde_json::json!({
+                    "disk": d.number,
+                    "title": d.title(),
+                    "bus": d.bus,
+                    "media": d.media,
+                    "health_available": snap.is_available(),
+                    "health_source": snap.source,
+                    "health_unavailable_reason": snap.unavailable_reason,
+                    "health_score": score.as_ref().ok(),
+                    "health_score_unavailable_reason": score.as_ref().err(),
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "platform": p.name(),
+            "system": sys,
+            "drive_enumeration_error": enum_error,
+            "drives": drive_json,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
+        return Ok(EXIT_OK);
+    }
+
+    print!("{}", sys.format_report());
+    println!("\nDrives ({}):", p.name());
+    if let Some(err) = enum_error {
+        println!("  [UNSUPPORTED] Could not enumerate drives: {err}");
+        return Ok(EXIT_OK);
+    }
+    if drive_reports.is_empty() {
+        println!("  No drives found.");
+        return Ok(EXIT_OK);
+    }
+    for (d, snap, score) in drive_reports {
+        println!("  Disk {} — {} ({}, {})", d.number, d.title(), d.bus.label(), d.media.label());
+        if snap.is_available() {
+            println!("    Health telemetry:    available ({})", snap.source.label());
+        } else {
+            let why = snap.unavailable_reason.as_deref().unwrap_or("not available");
+            println!("    Health telemetry:    unavailable ({why})");
         }
-    } else {
-        println!("Custom health score: unavailable");
+        match score {
+            Ok(s) => println!("    Custom health score: available ({}% {})", s.percent, s.status.label()),
+            Err(reason) => println!("    Custom health score: unavailable ({reason})"),
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn print_health(d: &DriveInfo, snap: &HealthSnapshot) {
+    match snap.health_score_result(d.media) {
+        Ok(score) => {
+            println!("Custom health score: {}% ({})", score.percent, score.status.label());
+            println!("  Base {}% ({})", score.base_percent, score.base_source);
+            for reason in score.adjustments {
+                println!("  {reason}");
+            }
+        }
+        Err(reason) => {
+            println!("Custom health score: unavailable ({reason})");
+        }
     }
     let v = snap.verdict();
     println!("\nVerdict: {}", v.level.label());

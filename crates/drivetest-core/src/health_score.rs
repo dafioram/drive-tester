@@ -91,6 +91,12 @@ impl Calculator {
 
 impl HealthSnapshot {
     pub fn health_score(&self, media: MediaKind) -> Option<HealthScore> {
+        self.health_score_result(media).ok()
+    }
+
+    /// Computes the custom health score, or returns a plain-language reason why
+    /// this drive or snapshot cannot be scored.
+    pub fn health_score_result(&self, media: MediaKind) -> Result<HealthScore, String> {
         if let Some(nvme) = &self.nvme {
             let mut calc = Calculator::new(
                 100u8.saturating_sub(nvme.percentage_used),
@@ -105,15 +111,31 @@ impl HealthSnapshot {
             {
                 calc.cap(20, "available spare below threshold");
             }
-            return Some(calc.finish());
+            return Ok(calc.finish());
         }
 
-        let ata = self.ata.as_ref()?;
-        if ata.attributes.is_empty()
-            || ata.smart_passed == Some(false)
-            || ata.attributes.iter().any(|attribute| attribute.failing_now && attribute.flags & 1 != 0)
-        {
-            return None;
+        let Some(ata) = self.ata.as_ref() else {
+            if let Some(reason) = &self.unavailable_reason {
+                return Err(reason.clone());
+            }
+            if self.sd.is_some() {
+                return Err(
+                    "SD / MMC cards do not expose SMART or NVMe telemetry required for the custom health score".into(),
+                );
+            }
+            return Err("no SMART or NVMe health telemetry was returned by the drive".into());
+        };
+        if ata.attributes.is_empty() {
+            return Err("drive returned SMART data with no attributes".into());
+        }
+        if ata.smart_passed == Some(false) {
+            return Err("drive reports a failing SMART overall status; a percentage score is withheld".into());
+        }
+        if let Some(attr) = ata.attributes.iter().find(|attribute| attribute.failing_now && attribute.flags & 1 != 0) {
+            return Err(format!(
+                "pre-fail SMART attribute {} (ID {}) is at or below its failure threshold ({} <= {}); a percentage score is withheld",
+                attr.name, attr.id, attr.current, attr.threshold
+            ));
         }
         // ATA IDs are vendor-specific. Use an explicit remaining-life label where
         // available and prefer the standardized Device Statistics endurance value.
@@ -139,7 +161,35 @@ impl HealthSnapshot {
             let mut calc = match (ata.endurance_used, life) {
                 (Some(used), _) => Calculator::new(100u8.saturating_sub(used), "device statistics"),
                 (None, Some(attr)) => Calculator::new(attr.current, format!("attribute {} {}", attr.id, attr.name)),
-                _ => return None,
+                _ => {
+                    let endurance_detail = ata
+                        .endurance_unavailable_reason
+                        .as_deref()
+                        .unwrap_or("ATA Device Statistics page 7 (endurance used) was not reported by the drive");
+                    let attr231_detail = match ata.attributes.iter().find(|a| a.id == 231) {
+                        Some(attr) if attr.current > 100 => {
+                            format!("SMART attribute 231 ({}) has value {} (expected 0-100)", attr.name, attr.current)
+                        }
+                        Some(attr) => format!("SMART attribute 231 is labelled '{}', not 'SSD life left'", attr.name),
+                        None => "SMART attribute 231 (SSD life left) is not present".to_string(),
+                    };
+                    let vendor_wear: Vec<String> = [177u8, 202, 233]
+                        .into_iter()
+                        .filter_map(|id| ata.attributes.iter().find(|a| a.id == id))
+                        .map(|a| format!("ID {} ({})", a.id, a.name))
+                        .collect();
+                    let vendor_note = if vendor_wear.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " Present vendor-specific wear attributes ({}) are not used because ATA attribute IDs vary by vendor.",
+                            vendor_wear.join(", ")
+                        )
+                    };
+                    return Err(format!(
+                        "SATA SSD custom health score requires ATA Device Statistics page 7 or SMART attribute 231 (SSD life left): {endurance_detail}; {attr231_detail}.{vendor_note}"
+                    ));
+                }
             };
             calc.penalty(raw(5), 3.0, 30.0, "retired/reallocated blocks");
             calc.penalty(raw(187), 8.0, 40.0, "uncorrectable reads");
@@ -160,6 +210,6 @@ impl HealthSnapshot {
             calc
         };
         calc.force_caution = pending > 0 || offline > 0;
-        Some(calc.finish())
+        Ok(calc.finish())
     }
 }

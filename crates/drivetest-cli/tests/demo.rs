@@ -34,6 +34,30 @@ fn health_formats_have_the_same_exit_status_and_json_includes_the_custom_score()
     let flash = demo(&["health", "2", "--json"]);
     let snapshot: Value = serde_json::from_slice(&flash.stdout).unwrap();
     assert!(snapshot.get("health_score").unwrap().is_null());
+    assert!(snapshot["health_score_unavailable_reason"].as_str().unwrap().contains("USB bridge"));
+
+    let flash_text = demo(&["health", "2"]);
+    let text = String::from_utf8_lossy(&flash_text.stdout);
+    assert!(text.contains("Custom health score: unavailable ("));
+    assert!(text.contains("USB bridge"));
+}
+
+#[test]
+fn check_command_reports_system_and_drive_support() {
+    let text = demo(&["check"]);
+    assert_eq!(text.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(stdout.contains("GUI compatibility:"));
+    assert!(stdout.contains("Custom health score: available"));
+    assert!(stdout.contains("Custom health score: unavailable ("));
+
+    let json = demo(&["check", "--json"]);
+    assert_eq!(json.status.code(), Some(0));
+    let payload: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert!(payload["system"]["os"].is_string());
+    let drives = payload["drives"].as_array().unwrap();
+    assert!(!drives.is_empty());
+    assert!(drives.iter().any(|d| d["health_score_unavailable_reason"].is_string()));
 }
 
 #[test]

@@ -171,7 +171,14 @@ fn ata(stats: &[(u8, u8, u64)], endurance_used: Option<u8>) -> HealthSnapshot {
         .collect();
     HealthSnapshot::from_ata(
         HealthSource::AtaSmart,
-        AtaHealth { attributes, endurance_used, smart_passed: Some(true), identify: None, self_test: None },
+        AtaHealth {
+            attributes,
+            endurance_used,
+            endurance_unavailable_reason: None,
+            smart_passed: Some(true),
+            identify: None,
+            self_test: None,
+        },
     )
 }
 
@@ -198,6 +205,39 @@ fn custom_hdd_and_sata_scores_match_the_script_rules() {
 }
 
 #[test]
+fn health_score_result_reports_exact_unavailability_reasons() {
+    let missing =
+        HealthSnapshot::unavailable("USB bridge blocks SMART").health_score_result(MediaKind::Ssd).unwrap_err();
+    assert!(missing.contains("USB bridge blocks SMART"));
+
+    let empty = ata(&[], None).health_score_result(MediaKind::Hdd).unwrap_err();
+    assert!(empty.contains("no attributes"));
+
+    let mut failed_smart = ata(&[(5, 100, 0)], None);
+    failed_smart.ata.as_mut().unwrap().smart_passed = Some(false);
+    let reason = failed_smart.health_score_result(MediaKind::Hdd).unwrap_err();
+    assert!(reason.contains("failing SMART overall status"));
+
+    let mut failing_attr = ata(&[(5, 5, 100)], None);
+    let attr = &mut failing_attr.ata.as_mut().unwrap().attributes[0];
+    attr.flags = 1;
+    attr.threshold = 10;
+    attr.failing_now = true;
+    let reason = failing_attr.health_score_result(MediaKind::Hdd).unwrap_err();
+    assert!(reason.contains("ID 5") && reason.contains("failure threshold"));
+
+    let mut sata_ssd = ata(&[(177, 98, 2), (233, 95, 0)], None);
+    sata_ssd.ata.as_mut().unwrap().endurance_unavailable_reason = Some("READ LOG EXT rejected by controller".into());
+    let reason = sata_ssd.health_score_result(MediaKind::Ssd).unwrap_err();
+    assert!(reason.contains("READ LOG EXT rejected by controller"));
+    assert!(reason.contains("attribute 231"));
+    assert!(reason.contains("ID 177") && reason.contains("ID 233"));
+
+    let out_of_range = ata(&[(231, 200, 0)], None).health_score_result(MediaKind::Ssd).unwrap_err();
+    assert!(out_of_range.contains("200") && out_of_range.contains("0-100"));
+}
+
+#[test]
 fn custom_nvme_score_applies_penalty_and_critical_caps() {
     let mut page = [0u8; 512];
     page[5] = 3;
@@ -216,11 +256,15 @@ fn custom_nvme_score_applies_penalty_and_critical_caps() {
 
 #[test]
 fn ata_endurance_requires_valid_normalized_device_statistics() {
+    use drivetest_core::health::diagnose_ata_endurance_page;
     let mut page = [0; 512];
+    assert!(diagnose_ata_endurance_page(&page).unwrap_err().contains("page header 0x00"));
     page[2] = 7;
     page[8] = 23;
     page[15] = 0xc0;
     assert_eq!(parse_ata_endurance_page(&page), None);
+    let why = diagnose_ata_endurance_page(&page).unwrap_err();
+    assert!(why.contains("normalized") && why.contains("0xC0"));
     page[15] = 0xe0;
     assert_eq!(parse_ata_endurance_page(&page), Some(23));
     assert_eq!(parse_ata_endurance_page(&page[..8]), None);

@@ -256,6 +256,8 @@ pub fn parse_ata_identify(data: &[u8]) -> Option<AtaIdentify> {
 pub struct AtaHealth {
     #[serde(default)]
     pub endurance_used: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endurance_unavailable_reason: Option<String>,
     #[serde(default)]
     pub smart_passed: Option<bool>,
     pub attributes: Vec<SmartAttribute>,
@@ -265,12 +267,40 @@ pub struct AtaHealth {
 
 /// ATA Device Statistics page 7, first statistic. Requires supported, valid, normalized data.
 pub fn parse_ata_endurance_page(data: &[u8]) -> Option<u8> {
-    if data.get(2) != Some(&7) {
-        return None;
+    diagnose_ata_endurance_page(data).ok()
+}
+
+/// Parses ATA Device Statistics page 7 or explains why the reply could not be used.
+pub fn diagnose_ata_endurance_page(data: &[u8]) -> Result<u8, String> {
+    let Some(&page) = data.get(2) else {
+        return Err("ATA Device Statistics page 7 reply was too short".into());
+    };
+    if page != 7 {
+        return Err(format!("drive returned page header 0x{page:02X} instead of ATA Device Statistics page 7 (0x07)"));
     }
-    let entry = u64::from_le_bytes(data.get(8..16)?.try_into().ok()?);
-    let required = (1u64 << 63) | (1u64 << 62) | (1u64 << 61);
-    ((entry & required) == required).then_some(entry as u8)
+    let Some(bytes) = data.get(8..16).and_then(|s| <[u8; 8]>::try_from(s).ok()) else {
+        return Err("ATA Device Statistics page 7 reply was truncated before the endurance entry".into());
+    };
+    let entry = u64::from_le_bytes(bytes);
+    let mut missing = Vec::new();
+    if entry & (1u64 << 63) == 0 {
+        missing.push("supported");
+    }
+    if entry & (1u64 << 62) == 0 {
+        missing.push("valid");
+    }
+    if entry & (1u64 << 61) == 0 {
+        missing.push("normalized");
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "ATA Device Statistics page 7 endurance statistic is missing required flags: {} (flags byte 0x{:02X}, value {})",
+            missing.join(", "),
+            bytes[7],
+            entry as u8
+        ));
+    }
+    Ok(entry as u8)
 }
 
 // ---------------------------------------------------------------- NVMe
@@ -806,6 +836,7 @@ mod tests {
             HealthSource::AtaSmart,
             AtaHealth {
                 endurance_used: None,
+                endurance_unavailable_reason: None,
                 smart_passed: None,
                 attributes: attrs,
                 self_test: Some(parse_self_test_status(data[363])),
@@ -875,6 +906,7 @@ mod tests {
                 HealthSource::AtaSmart,
                 AtaHealth {
                     endurance_used: None,
+                    endurance_unavailable_reason: None,
                     smart_passed: None,
                     attributes: parse_ata_smart(d, Some(&thr)),
                     self_test: None,

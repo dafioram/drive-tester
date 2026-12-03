@@ -766,15 +766,18 @@ impl DriveTestApp {
                 ui.label(format!("· {t} °C"));
             }
         });
-        if let Some(score) = h.health_score(d.media) {
-            ui.collapsing(format!("Custom health score: {}% ({})", score.percent, score.status.label()), |ui| {
-                ui.label(format!("Base {}% ({})", score.base_percent, score.base_source));
-                for reason in score.adjustments {
-                    ui.label(reason);
-                }
-            });
-        } else {
-            ui.weak("Custom health score unavailable");
+        match h.health_score_result(d.media) {
+            Ok(score) => {
+                ui.collapsing(format!("Custom health score: {}% ({})", score.percent, score.status.label()), |ui| {
+                    ui.label(format!("Base {}% ({})", score.base_percent, score.base_source));
+                    for reason in score.adjustments {
+                        ui.label(reason);
+                    }
+                });
+            }
+            Err(reason) => {
+                ui.weak(format!("Custom health score unavailable: {reason}"));
+            }
         }
         for r in &v.reasons {
             ui.label(format!("• {r}"));

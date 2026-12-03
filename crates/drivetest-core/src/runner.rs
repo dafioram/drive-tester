@@ -250,7 +250,8 @@ pub fn run_job(
         send(JobEvent::Temperature { elapsed_s: 0.0, celsius: c });
     }
     let can_sample = before.temperature_c.is_some();
-    report.health.score_before = before.health_score(req.drive.media);
+    let score_before = before.health_score_result(req.drive.media);
+    report.health.score_before = score_before.as_ref().ok().cloned();
     report.health.before = Some(before.clone());
 
     let mut log: Vec<String> = Vec::new();
@@ -414,7 +415,10 @@ pub fn run_job(
     report.health.changes = health_changes(&before, &after);
     report.health.verdict = Some(if after.is_available() { after.verdict() } else { before.verdict() });
     let identify = after.identify().or(before.identify()).cloned();
-    report.health.score_after = after.health_score(report.drive.media);
+    let score_after = after.health_score_result(report.drive.media);
+    report.health.score_after = score_after.as_ref().ok().cloned();
+    report.health.score_unavailable_reason =
+        if after.is_available() { score_after.err() } else { score_before.err().or_else(|| score_after.err()) };
     report.health.after = Some(after);
     report.smr = Some(assess_smr(req.drive.media, &req.drive.model, identify.as_ref(), write_probe.as_ref()));
     report.temperatures = temps;

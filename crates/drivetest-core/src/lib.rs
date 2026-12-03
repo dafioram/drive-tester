@@ -38,6 +38,7 @@ pub mod signature;
 pub mod speedclass;
 pub mod stale;
 pub mod stats;
+pub mod support;
 pub mod writetest;
 
 /// Version of the tool, recorded in every report.

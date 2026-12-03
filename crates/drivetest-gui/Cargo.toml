@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 drivetest-core.workspace = true
-eframe.workspace = true
+eframe = { workspace = true, features = ["glow"] }
 chrono.workspace = true
 
 [target.'cfg(windows)'.dependencies]

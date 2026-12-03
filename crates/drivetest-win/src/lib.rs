@@ -25,7 +25,9 @@ mod health;
 mod platform;
 mod rawdisk;
 mod sdcard;
+mod support;
 mod system;
 mod volumes;
 
 pub use platform::WinPlatform;
+pub use support::{check_system, install_crash_handler, show_error_dialog, show_info_dialog, write_to_parent_console};

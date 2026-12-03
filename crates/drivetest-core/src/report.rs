@@ -98,6 +98,8 @@ pub struct HealthSection {
     pub score_before: Option<crate::health_score::HealthScore>,
     #[serde(default)]
     pub score_after: Option<crate::health_score::HealthScore>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_unavailable_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

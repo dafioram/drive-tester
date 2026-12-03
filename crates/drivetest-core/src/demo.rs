@@ -777,6 +777,7 @@ impl Platform for DemoPlatform {
                     HealthSource::AtaSmart,
                     AtaHealth {
                         endurance_used: None,
+                        endurance_unavailable_reason: None,
                         smart_passed: Some(true),
                         attributes: vec![
                             attr(1, 200, 200, 51, 0),

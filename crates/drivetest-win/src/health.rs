@@ -6,7 +6,7 @@ use std::io;
 use std::mem::{offset_of, size_of};
 
 use drivetest_core::health::{
-    AtaHealth, HealthSnapshot, parse_ata_endurance_page, parse_ata_identify, parse_ata_smart, parse_nvme_health,
+    AtaHealth, HealthSnapshot, diagnose_ata_endurance_page, parse_ata_identify, parse_ata_smart, parse_nvme_health,
     parse_nvme_self_test_log, parse_self_test_status,
 };
 use drivetest_core::model::{BusType, HealthSource};
@@ -229,16 +229,29 @@ fn ata_health(h: &Handle, t: Transport) -> io::Result<AtaHealth> {
         Some((0xf4, 0x2c)) => Some(false),
         _ => None,
     };
-    let endurance_used = if identify.as_ref().is_none_or(|id| id.rotation_rate_rpm.is_none()) {
-        let command =
-            AtaCommand { features: 0, count: 1, lba_low: 4, lba_mid: 7, lba_high: 0, command: 0x2F, data_in: true };
-        run(h, t, &command).ok().and_then(|reply| parse_ata_endurance_page(&reply.data))
-    } else {
-        None
-    };
+    let (endurance_used, endurance_unavailable_reason) =
+        if identify.as_ref().is_none_or(|id| id.rotation_rate_rpm.is_none()) {
+            let command =
+                AtaCommand { features: 0, count: 1, lba_low: 4, lba_mid: 7, lba_high: 0, command: 0x2F, data_in: true };
+            match run(h, t, &command) {
+                Ok(reply) => match diagnose_ata_endurance_page(&reply.data) {
+                    Ok(used) => (Some(used), None),
+                    Err(reason) => (None, Some(reason)),
+                },
+                Err(e) => (
+                    None,
+                    Some(format!(
+                        "ATA Device Statistics page 7 (READ LOG EXT) was rejected by the drive or storage driver ({e})"
+                    )),
+                ),
+            }
+        } else {
+            (None, None)
+        };
     Ok(AtaHealth {
         smart_passed,
         endurance_used,
+        endurance_unavailable_reason,
         attributes: parse_ata_smart(&data, thresholds.as_ref().map(|t| &t[..])),
         self_test: Some(parse_self_test_status(data[363])),
         identify,
@@ -328,8 +341,29 @@ fn nvme_start_self_test(h: &Handle, code: u8) -> io::Result<()> {
 /// Reads health using the interface the bus suggests, falling back where useful.
 pub fn read(disk: u32, bus: BusType) -> Result<HealthSnapshot, PlatformError> {
     if bus == BusType::Nvme {
-        let h = open_for_commands(disk).or_else(|_| open(&disk_path(disk), 0, 0).map_err(PlatformError::Io))?;
-        let log = nvme_log_any(&h, NVME_LOG_HEALTH, SECTOR)?;
+        let (h, admin_denied) = match open_for_commands(disk) {
+            Ok(h) => (h, false),
+            Err(PlatformError::AccessDenied(_)) => (open(&disk_path(disk), 0, 0).map_err(PlatformError::Io)?, true),
+            Err(e) => return Err(e),
+        };
+        let log = match nvme_log_any(&h, NVME_LOG_HEALTH, SECTOR) {
+            Ok(log) => log,
+            Err(e) => {
+                if admin_denied && e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                    return Err(PlatformError::AccessDenied(
+                        "run Drive Test as administrator to read NVMe health data".into(),
+                    ));
+                }
+                let hint = if admin_denied {
+                    " Try running from an Administrator terminal, or note that older Windows 10 builds or vendor/RAID NVMe drivers may not support Windows NVMe health-log queries."
+                } else {
+                    " Older Windows 10 builds or vendor/RAID NVMe drivers may not support IOCTL_STORAGE_QUERY_PROPERTY for NVMe health logs (the Microsoft stornvme driver does)."
+                };
+                return Ok(HealthSnapshot::unavailable(format!(
+                    "No health data: this NVMe driver did not answer the Windows NVMe health-log query ({e}).{hint}"
+                )));
+            }
+        };
         let mut snap = parse_nvme_health(&log)
             .map(HealthSnapshot::from_nvme)
             .ok_or_else(|| PlatformError::Other("could not parse the NVMe health log".into()))?;
